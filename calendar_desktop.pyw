@@ -2,7 +2,8 @@
 Click any date -> add one or more events, each with its own color.
 A day shows the colors of all its events. Hover a day -> see its events.
 Click the month title -> pick a month; click again -> pick a year.
-Drag the title bar to move it. Right-click -> notes, transparency, size, theme, week start, exit.
+Drag the title bar to move it. Right-click -> notes, transparency, size, theme, week start, time format (24h EU / 12h US), exit.
+Events can have a time: a start ("at 9"), a start and end ("9 to 10"), or none (all day). Type it or pick it.
 On Windows it lives inside the desktop itself: on every virtual desktop, never over programs.
 Data is saved in your home folder: desktop_calendar_data.json and desktop_calendar_notes.txt
 Errors (if any) go to: desktop_calendar_error.log  (the app keeps running)
@@ -11,6 +12,7 @@ import calendar
 import datetime
 import json
 import os
+import re
 import socket
 import sys
 import tkinter as tk
@@ -41,7 +43,8 @@ THEMES = {
                   wkend="#d43c3c", wkend_dim="#e6a8a8"),
 }
 DEFAULT_SETTINGS = {"theme": "dark", "alpha": 0.85, "size": 9, "notes": True,
-                    "week_start": 0}  # 0 = Monday, 6 = Sunday
+                    "week_start": 0,  # 0 = Monday, 6 = Sunday
+                    "time_format": "24"}  # "24" = EU (21:00), "12" = US (9:00 PM)
 DAY_ABBR = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
 MONTHS = [calendar.month_abbr[i] for i in range(1, 13)]
 
@@ -67,6 +70,37 @@ def log_error(text):
             f.write(datetime.datetime.now().isoformat() + "\n" + text + "\n")
     except Exception:
         pass
+
+
+# ---- crash guard: this process only watches; the calendar itself runs as a child ----
+# If the calendar ever dies (even a hard crash inside Tk), it is started again in 2 seconds.
+# A normal Exit (code 0) ends the guard too. Run with --child to skip the guard.
+CHILD = "--child" in sys.argv or os.environ.get("CALENDAR_NO_GUARD") == "1"
+
+
+def guard():
+    import subprocess
+    import time
+    flags = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
+    crashes = []
+    while True:
+        try:
+            code = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child"],
+                                    creationflags=flags).wait()
+        except Exception:
+            log_error(traceback.format_exc())
+            code = 1
+        if code == 0:
+            return
+        now = time.time()
+        crashes = [t for t in crashes if now - t < 120] + [now]
+        log_error("calendar stopped (exit code %s), starting it again" % code)
+        time.sleep(2 if len(crashes) < 5 else 60)  # crashing over and over: slow down
+
+
+if not CHILD:
+    guard()
+    sys.exit(0)
 
 
 # ---- only one calendar at a time ----
@@ -113,6 +147,161 @@ def set_autostart(on):
         pass
 
 
+# ---- times (stored as 24h "HH:MM", shown in the chosen format) ----
+_STORED = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_TYPED = re.compile(r"^(\d{1,2})(?:\s*[:.h]?\s*(\d{2}))?\s*(am|pm|a|p)?$")
+
+
+def parse_time(text):
+    """What the user typed -> "HH:MM", or None when empty. Raises ValueError when not a time.
+    Accepts 9, 9:30, 9.30, 0930, 21:00, 9am, 9:30 pm ..."""
+    s = (text or "").strip().lower()
+    if not s:
+        return None
+    m = _TYPED.match(s)
+    if not m:
+        raise ValueError(text)
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if mi > 59:
+        raise ValueError(text)
+    if ap:
+        if not 1 <= h <= 12:
+            raise ValueError(text)
+        h = h % 12 + (12 if ap.startswith("p") else 0)
+    elif h > 23:
+        raise ValueError(text)
+    return "%02d:%02d" % (h, mi)
+
+
+def fmt_time(hhmm):
+    if not hhmm:
+        return ""
+    if settings.get("time_format") == "12":
+        h, mi = int(hhmm[:2]), hhmm[3:]
+        return "%d:%s %s" % (h % 12 or 12, mi, "AM" if h < 12 else "PM")
+    return hhmm
+
+
+def time_label(e):
+    a, b = e.get("start"), e.get("end")
+    if a and b:
+        return fmt_time(a) + "–" + fmt_time(b)
+    return fmt_time(a)
+
+
+# The pick-lists are created once and never destroyed. The ttk.Combobox version crashed Tk 9
+# (tcl9tk90.dll access violation), and destroying popup menus with the editor window crashed it
+# in tests, so these menus live for the whole run.
+_pick_menus = {}
+_pick_target = {"entry": None}
+
+
+def _pick_menu(kind, values, per_col):
+    key = (kind, values[0], len(values))
+    if key not in _pick_menus:
+        menu = tk.Menu(root, tearoff=0)
+
+        def put(v):
+            try:
+                e = _pick_target["entry"]
+                e.delete(0, "end")
+                e.insert(0, v)
+            except Exception:
+                pass
+        for i, v in enumerate(values):
+            menu.add_command(label=v, columnbreak=bool(i and i % per_col == 0),
+                             command=lambda v=v: put(v))
+        _pick_menus[key] = menu
+    return _pick_menus[key]
+
+
+class TimeBox:
+    """Hour : minute (and AM/PM in 12-hour mode). Type it, or press the arrow and pick any
+    hour / any minute from the list. Empty hour = no time.
+    (Plain Entry + shared Menu on purpose, see _pick_menus.)"""
+
+    def __init__(self, parent, hhmm, on_return):
+        self.twelve = settings.get("time_format") == "12"
+        self.frame = tk.Frame(parent)
+        self.hours = ["%d" % h for h in range(1, 13)] if self.twelve else ["%02d" % h for h in range(24)]
+        self.minutes = ["%02d" % m for m in range(60)]
+        self.h = tk.Entry(self.frame, width=3, justify="center", font=(FONT, 10))
+        self.m = tk.Entry(self.frame, width=3, justify="center", font=(FONT, 10))
+        self.h.pack(side="left")
+        self.hb = tk.Button(self.frame, text="▾", padx=2, pady=0, command=lambda: self.popup(self.hb, self.h, self.hours, 6))
+        self.hb.pack(side="left")
+        tk.Label(self.frame, text=":").pack(side="left")
+        self.m.pack(side="left")
+        self.mb = tk.Button(self.frame, text="▾", padx=2, pady=0, command=lambda: self.popup(self.mb, self.m, self.minutes, 10))
+        self.mb.pack(side="left")
+        self.ap = None
+        if self.twelve:
+            self.ap = tk.Button(self.frame, text="AM", width=3, pady=0,
+                                command=lambda: self.ap.config(text="PM" if self.ap["text"] == "AM" else "AM"))
+            self.ap.pack(side="left", padx=(4, 0))
+        self.set(hhmm)
+        for w in (self.h, self.m):
+            w.bind("<Return>", on_return)
+
+    @staticmethod
+    def _put(entry, value):
+        entry.delete(0, "end")
+        entry.insert(0, value)
+
+    def popup(self, button, entry, values, per_col):
+        menu = _pick_menu("h" if values is self.hours else "m", values, per_col)
+        _pick_target["entry"] = entry
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def set(self, hhmm):
+        if not hhmm:
+            self._put(self.h, "")
+            self._put(self.m, "")
+            if self.ap:
+                self.ap.config(text="AM")
+            return
+        hh, mm = int(hhmm[:2]), hhmm[3:]
+        if self.twelve:
+            self._put(self.h, str(hh % 12 or 12))
+            self.ap.config(text="AM" if hh < 12 else "PM")
+        else:
+            self._put(self.h, "%02d" % hh)
+        self._put(self.m, mm)
+
+    def get(self):
+        """-> text for parse_time"""
+        h, m = self.h.get().strip(), self.m.get().strip()
+        if not h and not m:
+            return ""
+        if m.isdigit() and len(m) == 1:
+            m = "0" + m  # "9" : "5" -> 9:05
+        if h and not h.isdigit():
+            text = h  # the whole time was typed in the hour box, e.g. "9:30pm"
+        else:
+            text = h + (":" + m if m else "")
+        if self.twelve and not re.search(r"[ap]", text.lower()):
+            lead = re.match(r"\d+", text)
+            digits = lead.group() if lead else ""
+            hour = int(digits if len(digits) <= 2 else digits[:-2]) if digits else -1
+            if 1 <= hour <= 12:  # 13-23 or 0 typed in 12-hour mode: already unambiguous
+                text += " " + self.ap["text"]
+        return text
+
+    def mark(self, bad):
+        for w in (self.h, self.m):
+            w.config(fg="#d32f2f" if bad else "black")
+
+    def focus_set(self):
+        self.h.focus_set()
+
+
+def sort_events(evs):
+    return sorted(evs, key=lambda e: e.get("start") or "99:99")  # timed first, in time order
+
+
 # ---- saving ----
 def normalize(v):
     """Any old or new format -> list of {"text", "color"}."""
@@ -128,8 +317,14 @@ def normalize(v):
         text = str(e.get("text") or "").strip()
         color = e.get("color") if e.get("color") in COLORS else None
         if text or color:
-            out.append({"text": text, "color": color})
-    return out
+            ev = {"text": text, "color": color}
+            start, end = e.get("start"), e.get("end")
+            if isinstance(start, str) and _STORED.match(start):
+                ev["start"] = start
+                if isinstance(end, str) and _STORED.match(end):
+                    ev["end"] = end
+            out.append(ev)
+    return sort_events(out)
 
 
 def load():
@@ -158,6 +353,8 @@ def load():
             pass
     if settings.get("theme") not in THEMES:
         settings["theme"] = "dark"
+    if settings.get("time_format") not in ("24", "12"):
+        settings["time_format"] = "24"
     return marks, settings
 
 
@@ -500,7 +697,8 @@ def show_tip(w):
         row = tk.Frame(tip_box, bg=t["bg"])
         row.pack(anchor="w", padx=8, pady=1)
         tk.Label(row, text="", width=1, bg=COLORS.get(e.get("color"), t["dim"])).pack(side="left")
-        tk.Label(row, text=e.get("text") or "(no name)", bg=t["bg"], fg=t["fg"],
+        tm = time_label(e)
+        tk.Label(row, text=(tm + "  " if tm else "") + (e.get("text") or "(no name)"), bg=t["bg"], fg=t["fg"],
                  font=(FONT, 9), justify="left", wraplength=240).pack(side="left", padx=(6, 0))
     tk.Frame(tip_box, bg=t["bg"], height=5).pack()
     tip.update_idletasks()
@@ -590,16 +788,18 @@ def open_editor(d, x, y):
                 return name
         return list(COLORS)[len(rows) % len(COLORS)]
 
-    def add_row(text="", color="auto"):
+    def add_row(text="", color="auto", start=None, end=None):
         if color == "auto":
             color = next_color()
-        fr = tk.Frame(lst)
-        fr.pack(fill="x", pady=2)
+        box = tk.Frame(lst)
+        box.pack(fill="x", pady=3)
+        fr = tk.Frame(box)
+        fr.pack(fill="x")
         var = tk.StringVar(value=text)
         ent = tk.Entry(fr, textvariable=var, width=24, font=(FONT, 10))
         ent.pack(side="left", padx=(0, 6))
         ent.bind("<Return>", do_save)
-        r = {"frame": fr, "var": var, "color": color, "sw": {}}
+        r = {"frame": box, "ent": ent, "var": var, "color": color, "sw": {}}
         for name in [None] + list(COLORS):
             sw = tk.Label(fr, text="x" if name is None else "", width=2,
                           bg=COLORS.get(name, "#f0f0f0"), cursor="hand2")
@@ -607,6 +807,17 @@ def open_editor(d, x, y):
             sw.bind("<Button-1>", lambda e, n=name, r=r: pick(r, n))
             r["sw"][name] = sw
         tk.Button(fr, text="Remove", command=lambda r=r: remove_row(r)).pack(side="left", padx=(6, 0))
+        # time: type it or pick it. Start only = "at 9". Start + end = "9 - 10". Empty = all day.
+        tf = tk.Frame(box)
+        tf.pack(fill="x", pady=(2, 0))
+        tk.Label(tf, text="Start").pack(side="left")
+        r["start"] = TimeBox(tf, start, do_save)
+        r["start"].frame.pack(side="left", padx=(3, 10))
+        tk.Label(tf, text="End").pack(side="left")
+        r["end"] = TimeBox(tf, end, do_save)
+        r["end"].frame.pack(side="left", padx=(3, 8))
+        tk.Button(tf, text="Clear time", command=lambda r=r: (r["start"].set(None), r["end"].set(None))
+                  ).pack(side="left")
         rows.append(r)
         pick(r, color)
         ent.focus_set()
@@ -614,10 +825,40 @@ def open_editor(d, x, y):
 
     def do_save(event=None):
         evs = []
+        bad = None
+        problem = ""
         for r in rows:
             text = r["var"].get().strip()
+            times = []
+            for key in ("start", "end"):
+                r[key].mark(False)
+                try:
+                    times.append(parse_time(r[key].get()))
+                except ValueError:
+                    r[key].mark(True)
+                    bad = bad or r[key]
+                    problem = problem or "Time not valid: hour 0-23 (or 1-12 with AM/PM), minute 00-59."
+                    times.append(None)
+            if times[1] and not times[0]:
+                r["start"].mark(True)
+                bad = bad or r["start"]
+                problem = problem or "An end time needs a start time."
+            elif times[0] and times[1] and times[1] <= times[0]:
+                r["end"].mark(True)
+                bad = bad or r["end"]
+                problem = problem or "The end time must be after the start time (check AM/PM)."
             if text or r["color"]:
-                evs.append({"text": text, "color": r["color"]})
+                ev = {"text": text, "color": r["color"]}
+                if times[0]:
+                    ev["start"] = times[0]
+                    if times[1]:
+                        ev["end"] = times[1]
+                evs.append(ev)
+        if bad is not None:
+            bad.focus_set()  # nothing is saved until every time is a real time
+            err.config(text=problem)
+            return
+        evs = sort_events(evs)
         if evs:
             marks[k] = {"events": evs}
         else:
@@ -634,11 +875,13 @@ def open_editor(d, x, y):
 
     existing = events_for(d)
     for e in existing:
-        add_row(e.get("text", ""), e.get("color"))
+        add_row(e.get("text", ""), e.get("color"), e.get("start"), e.get("end"))
     if not existing:
         add_row()
 
     tk.Button(win, text="+ Add event", command=lambda: add_row()).pack(padx=8, pady=6, anchor="w")
+    err = tk.Label(win, text="", fg="#d32f2f", font=(FONT, 9))
+    err.pack(padx=8, anchor="w")
 
     btns = tk.Frame(win)
     btns.pack(padx=8, pady=(0, 8), fill="x")
@@ -655,7 +898,7 @@ def open_editor(d, x, y):
     win.geometry("+%d+%d" % (x, y))
     win.focus_force()
     if rows:
-        rows[-1]["frame"].winfo_children()[0].focus_set()
+        rows[-1]["ent"].focus_set()
 
 
 def on_click(event):
@@ -728,6 +971,10 @@ def quit_app():
         save_notes_now()
     except Exception:
         pass
+    if "--child" in sys.argv:
+        # leave at once with code 0, so the crash guard never mistakes Exit for a crash
+        # (Tk can crash while tearing windows down)
+        os._exit(0)
     root.destroy()
 
 
@@ -826,6 +1073,7 @@ def reset_position():
 
 # ---- right-click menu ----
 theme_var = tk.StringVar(value=settings["theme"])
+time_var = tk.StringVar(value=settings.get("time_format", "24"))
 week_var = tk.IntVar(value=int(settings.get("week_start", 0)))
 alpha_var = tk.DoubleVar(value=float(settings["alpha"]))
 size_var = tk.IntVar(value=int(settings["size"]))
@@ -863,6 +1111,11 @@ for label, v in [("Monday", 0), ("Sunday", 6)]:
     m_week.add_radiobutton(label=label, variable=week_var, value=v,
                            command=lambda v=v: set_setting("week_start", v))
 menu.add_cascade(label="Week starts on", menu=m_week)
+m_time = tk.Menu(menu, tearoff=0)
+for label, v in [("24-hour (EU)  21:00", "24"), ("12-hour (US)  9:00 PM", "12")]:
+    m_time.add_radiobutton(label=label, variable=time_var, value=v,
+                           command=lambda v=v: set_setting("time_format", v))
+menu.add_cascade(label="Time format", menu=m_time)
 menu.add_command(label="Move back to top-right", command=reset_position)
 menu.add_separator()
 menu.add_command(label="Exit (starts again next login)", command=quit_app)
@@ -1121,6 +1374,8 @@ finally:
             save_notes_now()
         except Exception:
             pass
+        if "--child" in sys.argv:
+            sys.exit(3)  # the guard starts a fresh copy
         try:
             import subprocess
             import time
