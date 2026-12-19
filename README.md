@@ -16,6 +16,11 @@ It becomes part of the desktop itself, like your icons: it never covers your pro
   - Start only = "at 9" (when you don't know when it ends). Start and end = "9 to 10:30". Both empty = all day. **Clear time** empties both.
   - The end must be after the start. A time that doesn't make sense turns red and nothing is saved until it's fixed.
   - Timed events are listed in time order, and the hover box shows the time before each event.
+- **Small events (timers):** for things like a game upgrade or a build that takes "12 hours from now". Click any date (or right-click → **+ Small event (timer)…**), choose **Small event (timer)**, type how long it takes in days / hours / minutes, and press **Start timer**. The calendar works out the finish time itself (12 h started at 16:00 = tomorrow 04:00) and puts it on that day.
+  - A small event only colors a thick **underline** at the bottom of the day, never the whole day, so it stays visible even on a day that has big events. Several timers on one day share the underline.
+  - Hover the day to see each timer's finish time and how long is left. The small-event screen lists every running timer, and **Remove** ends one early.
+  - **5 minutes before** it's done you get a reminder, and another when it's done: a popup in the bottom-right corner, with a sound. It stays until you click it, Windows Do Not Disturb doesn't hide it, and it doesn't take the keyboard away from a game.
+  - Timers are saved, so they keep running through a restart or a crash. If the calendar was off when a reminder was due, it shows the reminder as soon as it starts again.
 - **24-hour (EU) or 12-hour (US) time,** default 24-hour (right-click → Time format). In 12-hour mode each time has an **AM/PM** button.
 - **Crash guard:** if the calendar ever crashes, a small watcher process starts it again within 2 seconds (if it keeps crashing, it waits a minute between tries). **Exit** from the right-click menu stays closed. Because of the watcher, Task Manager shows two `pythonw` processes. Restarts are noted in `desktop_calendar_error.log`.
 - **Hover a day** to see all its events.
@@ -48,7 +53,8 @@ The calendar appears in the top-right corner and will start every time you log i
 | Action | How |
 |---|---|
 | Add or edit events | Click a date. Type a name, pick a colour, optionally set a start and end time, and use **+ Add event** for more. Press **Enter** or **Save**. |
-| See events | Hover over a date. Dates with named events have an underlined number. |
+| Start a timer (small event) | Right-click → **+ Small event (timer)…**, or click a date and choose **Small event (timer)**. Type days / hours / minutes, press **Enter** or **Start timer**. |
+| See events | Hover over a date. Dates with named events have an underlined number. Timers show as a colored bar under the day. |
 | Change month | Click `‹` or `›` |
 | Jump to a month or year | Click the month title (once = months, twice = years) |
 | Write notes | Click the Notes panel and type. Saved automatically. |
@@ -61,7 +67,7 @@ The calendar appears in the top-right corner and will start every time you log i
 
 Data is kept in your user folder (`C:\Users\<you>\`):
 
-- `desktop_calendar_data.json` holds your events and settings.
+- `desktop_calendar_data.json` holds your events, timers and settings.
 - `desktop_calendar_notes.txt` holds your notes.
 - `desktop_calendar_error.log` holds error messages and crash-guard restarts, only if something goes wrong. It's capped at 200 KB.
 

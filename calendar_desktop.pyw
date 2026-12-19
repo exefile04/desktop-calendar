@@ -4,6 +4,8 @@ A day shows the colors of all its events. Hover a day -> see its events.
 Click the month title -> pick a month; click again -> pick a year.
 Drag the title bar to move it. Right-click -> notes, transparency, size, theme, week start, time format (24h EU / 12h US), exit.
 Events can have a time: a start ("at 9"), a start and end ("9 to 10"), or none (all day). Type it or pick it.
+Small events (timers): pick "Small event", type how long it takes (e.g. 12 h). It lands on the day it
+finishes, shows as a colored underline, and you get a reminder 5 minutes before it is done.
 On Windows it lives inside the desktop itself: on every virtual desktop, never over programs.
 Data is saved in your home folder: desktop_calendar_data.json and desktop_calendar_notes.txt
 Errors (if any) go to: desktop_calendar_error.log  (the app keeps running)
@@ -15,9 +17,11 @@ import os
 import re
 import socket
 import sys
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
+import uuid
 
 HOME = os.path.expanduser("~")
 DATA = os.path.join(HOME, "desktop_calendar_data.json")
@@ -34,6 +38,18 @@ COLORS = {
     "Blue": "#90caf9",
     "Purple": "#ce93d8",
 }
+# small events (timers) are drawn as an underline, so they use stronger colors that stand out
+# on the dark and light themes and on top of a big event's pastel stripes
+TIMER_COLORS = {
+    "Red": "#ff3d3d",
+    "Orange": "#ff9100",
+    "Yellow": "#ffd600",
+    "Green": "#00c853",
+    "Blue": "#2979ff",
+    "Purple": "#d500f9",
+}
+WARN_SECONDS = 5 * 60  # reminder this long before a timer is done
+MAX_TIMER_DAYS = 365
 THEMES = {
     "dark": dict(bg="#16181c", fg="#e9eaee", dim="#70747d", hover="#262a31", line="#2b2f36",
                  today="#ffffff", sel="#30353f",
@@ -189,6 +205,68 @@ def time_label(e):
     return fmt_time(a)
 
 
+# ---- small events (timers) ----
+def parse_duration(days, hours, minutes):
+    """Three boxes -> seconds. Empty box = 0. Raises ValueError with a message for the user.
+    Any box can be over its normal range (e.g. 90 minutes or 36 hours)."""
+    total = 0
+    for text, unit, name in ((days, 86400, "Days"), (hours, 3600, "Hours"), (minutes, 60, "Minutes")):
+        s = (text or "").strip()
+        if not s:
+            continue
+        if not s.isdigit():
+            raise ValueError("%s: whole numbers only." % name)
+        total += int(s) * unit
+    if total <= 0:
+        raise ValueError("Type how long it takes.")
+    if total > MAX_TIMER_DAYS * 86400:
+        raise ValueError("At most %d days." % MAX_TIMER_DAYS)
+    return total
+
+
+def fmt_left(seconds):
+    """Seconds -> '1d 4h', '11h 52m', '4m', 'under 1m'."""
+    s = int(seconds)
+    if s < 60:
+        return "under 1m"
+    m = (s + 59) // 60  # round up: 4m 10s left -> "5m"
+    d, m = divmod(m, 1440)
+    h, m = divmod(m, 60)
+    if d:
+        return "%dd %dh" % (d, h) if h else "%dd" % d
+    if h:
+        return "%dh %dm" % (h, m) if m else "%dh" % h
+    return "%dm" % m
+
+
+def fmt_finish(ts, now=None):
+    """Timestamp -> 'today 04:00', 'tomorrow 04:00' or 'Sat 20 Dec 04:00'."""
+    dt = datetime.datetime.fromtimestamp(ts)
+    day = datetime.datetime.fromtimestamp(now if now is not None else time.time()).date()
+    hhmm = fmt_time(dt.strftime("%H:%M"))
+    if dt.date() == day:
+        return "today " + hhmm
+    if dt.date() == day + datetime.timedelta(days=1):
+        return "tomorrow " + hhmm
+    return dt.strftime("%a %d %b ") + hhmm
+
+
+def timer_name(t):
+    return t.get("text") or "Timer"
+
+
+def running_timers(now=None):
+    now = time.time() if now is None else now
+    return sorted((t for t in timers if t["end"] > now), key=lambda t: t["end"])
+
+
+def timers_by_date(now=None):
+    out = {}
+    for t in running_timers(now):
+        out.setdefault(datetime.date.fromtimestamp(t["end"]), []).append(t)
+    return out
+
+
 # The pick-lists are created once and never destroyed. The ttk.Combobox version crashed Tk 9
 # (tcl9tk90.dll access violation), and destroying popup menus with the editor window crashed it
 # in tests, so these menus live for the whole run.
@@ -327,10 +405,29 @@ def normalize(v):
     return sort_events(out)
 
 
+def normalize_timer(t):
+    """Saved timer -> {"id", "text", "color", "start", "end", "warned"} or None.
+    start / end are Unix timestamps, so a timer stays right across restarts and clock changes."""
+    if not isinstance(t, dict):
+        return None
+    try:
+        end = float(t["end"])
+        start = float(t.get("start", end))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (0 < end < 4102444800 and 0 < start <= end):  # sane range, up to the year 2100
+        return None
+    return {"id": str(t.get("id") or uuid.uuid4().hex),
+            "text": str(t.get("text") or "").strip()[:200],
+            "color": t.get("color") if t.get("color") in TIMER_COLORS else "Orange",
+            "start": start, "end": end,
+            "warned": bool(t.get("warned"))}
+
+
 def load():
-    marks, settings = {}, dict(DEFAULT_SETTINGS)
+    marks, settings, timers = {}, dict(DEFAULT_SETTINGS), []
     if not os.path.exists(DATA):
-        return marks, settings
+        return marks, settings, timers
     try:
         with open(DATA, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -339,6 +436,10 @@ def load():
             src = raw["marks"]
             if isinstance(raw.get("settings"), dict):
                 settings.update(raw["settings"])
+            for t in raw.get("timers") if isinstance(raw.get("timers"), list) else []:
+                t = normalize_timer(t)
+                if t:
+                    timers.append(t)
         elif isinstance(raw, dict):
             src = raw
         for k, v in src.items():
@@ -355,7 +456,7 @@ def load():
         settings["theme"] = "dark"
     if settings.get("time_format") not in ("24", "12"):
         settings["time_format"] = "24"
-    return marks, settings
+    return marks, settings, timers
 
 
 def write_atomic(path, text):
@@ -371,7 +472,8 @@ def write_atomic(path, text):
 
 
 def save():
-    write_atomic(DATA, json.dumps({"marks": marks, "settings": settings}, ensure_ascii=False))
+    write_atomic(DATA, json.dumps({"marks": marks, "settings": settings, "timers": timers},
+                                  ensure_ascii=False))
 
 
 def load_notes():
@@ -389,7 +491,7 @@ def events_for(d):
     return (marks.get(d.isoformat()) or {}).get("events", [])
 
 
-marks, settings = load()
+marks, settings, timers = load()
 for _k, _v in DEFAULT_SETTINGS.items():
     settings.setdefault(_k, _v)
 if IS_WIN and not settings.get("dpi_aware"):
@@ -470,7 +572,7 @@ notes_text.insert("1.0", load_notes())
 notes_text.edit_reset()
 notes_text.edit_modified(False)
 
-cell = {"w": 30, "h": 22}
+cell = {"w": 30, "h": 22, "bar": 3}
 
 
 def theme():
@@ -486,10 +588,13 @@ def render_days():
         lb.config(text=DAY_ABBR[wd], fg=t["wkend"] if wd >= 5 else t["fg"])
     first = calendar.Calendar(ws).monthdatescalendar(view["y"], view["m"])[0][0]
     W, H = cell["w"], cell["h"]
+    bar = cell["bar"]
+    small = timers_by_date()
     for i, cv in enumerate(cells):
         d = first + datetime.timedelta(days=i)
         cv._date = d
         evs = events_for(d)
+        tl = small.get(d, [])
         colors = [COLORS[e["color"]] for e in evs if e.get("color") in COLORS]
         in_month = d.month == view["m"]
         is_today = d == today
@@ -502,6 +607,17 @@ def render_days():
             x0 = round(j * W / n)
             x1 = round((j + 1) * W / n)
             cv.create_rectangle(x0, 0, x1, H, fill=c, outline="")
+        # small events: a thick underline at the bottom, one piece per timer.
+        # On a colored (big event) day a dark edge goes around it, so it always stands out.
+        if tl:
+            y0 = H - bar
+            if colors:
+                cv.create_rectangle(0, y0 - 2, W, H, fill="#16181c", outline="")
+            n = len(tl)
+            for j, tm in enumerate(tl):
+                x0 = round(j * W / n) + (1 if j else 0)  # 1px gap between timers
+                x1 = round((j + 1) * W / n)
+                cv.create_rectangle(x0, y0, x1, H, fill=TIMER_COLORS[tm["color"]], outline="")
         if is_today:
             cv.create_rectangle(0, 0, W - 1, H - 1, outline=t["today"], width=1)
         style = []
@@ -516,7 +632,7 @@ def render_days():
                 fg = t["wkend"] if in_month else t["wkend_dim"]
             else:
                 fg = t["fg"] if in_month else t["dim"]
-        cv.create_text(W / 2, H / 2, text=str(d.day), fill=fg,
+        cv.create_text(W / 2, (H - bar) / 2, text=str(d.day), fill=fg,
                        font=(FONT, s, " ".join(style) or "normal"))
 
 
@@ -565,7 +681,8 @@ def apply_look():
     s = int(settings["size"])
     f = tkfont.Font(root=root, family=FONT, size=s, weight="bold")
     cell["w"] = f.measure("00") + 14
-    cell["h"] = f.metrics("linespace") + 8
+    cell["bar"] = max(4, s // 2)  # thickness of a small event's underline
+    cell["h"] = f.metrics("linespace") + 8 + cell["bar"]
     for cv in cells:
         cv.config(width=cell["w"], height=cell["h"])
     for w in (root, cal, grid, header, notes, picker):
@@ -685,7 +802,9 @@ def show_tip(w):
     tip_job["id"] = None
     d = w._date
     evs = events_for(d)
-    if not evs:
+    now = time.time()
+    tl = timers_by_date(now).get(d, [])
+    if not evs and not tl:
         return
     t = theme()
     tip_box.config(bg=t["bg"], highlightbackground=t["line"])
@@ -700,6 +819,14 @@ def show_tip(w):
         tm = time_label(e)
         tk.Label(row, text=(tm + "  " if tm else "") + (e.get("text") or "(no name)"), bg=t["bg"], fg=t["fg"],
                  font=(FONT, 9), justify="left", wraplength=240).pack(side="left", padx=(6, 0))
+    for tm in tl:  # small events: an underline-shaped swatch, finish time and time left
+        row = tk.Frame(tip_box, bg=t["bg"])
+        row.pack(anchor="w", padx=8, pady=1)
+        tk.Frame(row, width=12, height=4, bg=TIMER_COLORS[tm["color"]]).pack(side="left", anchor="s", pady=(0, 3))
+        hhmm = fmt_time(datetime.datetime.fromtimestamp(tm["end"]).strftime("%H:%M"))
+        tk.Label(row, text="%s  %s  (in %s)" % (hhmm, timer_name(tm), fmt_left(tm["end"] - now)),
+                 bg=t["bg"], fg=t["fg"], font=(FONT, 9), justify="left", wraplength=240
+                 ).pack(side="left", padx=(6, 0))
     tk.Frame(tip_box, bg=t["bg"], height=5).pack()
     tip.update_idletasks()
     tw = tip.winfo_reqwidth()
@@ -754,10 +881,14 @@ def close_editor():
         editor["win"] = None
 
 
-def open_editor(d, x, y):
+def open_editor(d, x, y, mode=None):
+    """mode: "big" (events on this date), "small" (a timer: lands on the day it finishes),
+    or None = small when this date only has timers, else big."""
     hide_tip()
     close_editor()
     k = d.isoformat()
+    if mode is None:
+        mode = "small" if not events_for(d) and timers_by_date().get(d) else "big"
     win = tk.Toplevel(root)
     editor["win"] = win
     win.title(d.strftime("%d %B %Y"))
@@ -767,8 +898,21 @@ def open_editor(d, x, y):
         win.attributes("-toolwindow", True)  # no taskbar button
     win.protocol("WM_DELETE_WINDOW", close_editor)
 
-    tk.Label(win, text=d.strftime("%A, %d %B %Y"), font=(FONT, 10, "bold")).pack(padx=8, pady=(8, 4), anchor="w")
-    lst = tk.Frame(win)
+    head = tk.Label(win, text=d.strftime("%A, %d %B %Y"), font=(FONT, 10, "bold"))
+    head.pack(padx=8, pady=(8, 4), anchor="w")
+
+    # Big event = on this date, colors the whole day. Small event = a timer, underline only.
+    kind = tk.StringVar(value=mode)
+    bar = tk.Frame(win)
+    bar.pack(padx=8, pady=(0, 6), anchor="w")
+    big = tk.Frame(win)
+    small = tk.Frame(win)
+    for text, value in (("Big event", "big"), ("Small event (timer)", "small")):
+        tk.Radiobutton(bar, text=text, value=value, variable=kind, indicatoron=False,
+                       padx=10, pady=2, font=(FONT, 9), command=lambda: show_kind()
+                       ).pack(side="left", padx=(0, 4))
+
+    lst = tk.Frame(big)
     lst.pack(padx=8, fill="x")
     rows = []
 
@@ -879,26 +1023,138 @@ def open_editor(d, x, y):
     if not existing:
         add_row()
 
-    tk.Button(win, text="+ Add event", command=lambda: add_row()).pack(padx=8, pady=6, anchor="w")
-    err = tk.Label(win, text="", fg="#d32f2f", font=(FONT, 9))
+    tk.Button(big, text="+ Add event", command=lambda: add_row()).pack(padx=8, pady=6, anchor="w")
+    err = tk.Label(big, text="", fg="#d32f2f", font=(FONT, 9))
     err.pack(padx=8, anchor="w")
 
-    btns = tk.Frame(win)
+    btns = tk.Frame(big)
     btns.pack(padx=8, pady=(0, 8), fill="x")
     tk.Button(btns, text="Save", width=8, command=do_save).pack(side="left")
     tk.Button(btns, text="Delete all", width=9, command=do_delete_all).pack(side="left", padx=4)
     tk.Button(btns, text="Cancel", width=8, command=close_editor).pack(side="right")
 
+    # ---- small event (timer) ----
+    tk.Label(small, text="How long does it take? It goes on the day it finishes,\n"
+                         "and you get a reminder 5 minutes before.",
+             font=(FONT, 9), justify="left", fg="#555555").pack(padx=8, anchor="w")
+    nf = tk.Frame(small)
+    nf.pack(padx=8, pady=(6, 0), fill="x")
+    t_name = tk.StringVar()
+    t_ent = tk.Entry(nf, textvariable=t_name, width=24, font=(FONT, 10))
+    t_ent.pack(side="left", padx=(0, 6))
+    t_state = {"color": None, "sw": {}}
+
+    def t_pick(name):
+        t_state["color"] = name
+        for n, sw in t_state["sw"].items():
+            sw.config(relief="solid" if n == name else "flat", bd=2 if n == name else 1)
+
+    for name, c in TIMER_COLORS.items():
+        sw = tk.Label(nf, text="", width=2, bg=c, cursor="hand2")
+        sw.pack(side="left", padx=1)
+        sw.bind("<Button-1>", lambda e, n=name: t_pick(n))
+        t_state["sw"][name] = sw
+    used = {t["color"] for t in running_timers()}
+    t_pick(next((n for n in TIMER_COLORS if n not in used), "Orange"))  # a new color per builder
+
+    df = tk.Frame(small)
+    df.pack(padx=8, pady=(6, 0), anchor="w")
+    t_boxes = []
+    for label in ("days", "hours", "min"):
+        var = tk.StringVar()
+        ent = tk.Entry(df, textvariable=var, width=4, justify="center", font=(FONT, 10))
+        ent.pack(side="left")
+        ent.bind("<Return>", lambda e: t_save())
+        tk.Label(df, text=label, font=(FONT, 9)).pack(side="left", padx=(2, 10))
+        var.trace_add("write", lambda *a: t_preview())
+        t_boxes.append(var)
+    t_ent.bind("<Return>", lambda e: t_save())
+
+    t_info = tk.Label(small, text="", font=(FONT, 9), justify="left")
+    t_info.pack(padx=8, pady=(4, 0), anchor="w")
+
+    def t_preview():
+        try:
+            secs = parse_duration(*[v.get() for v in t_boxes])
+        except ValueError as ex:
+            empty = not any(v.get().strip() for v in t_boxes)
+            t_info.config(text="" if empty else str(ex), fg="#d32f2f")
+            return None
+        now = time.time()
+        t_info.config(text="Finishes " + fmt_finish(now + secs, now), fg="#2e7d32")
+        return secs
+
+    def t_save():
+        secs = t_preview()
+        if secs is None:
+            if not t_info["text"]:
+                t_info.config(text="Type how long it takes.", fg="#d32f2f")
+            return
+        now = time.time()
+        timers.append({"id": uuid.uuid4().hex, "text": t_name.get().strip()[:200],
+                       "color": t_state["color"] or "Orange", "start": now, "end": now + secs,
+                       "warned": secs <= WARN_SECONDS})  # shorter than 5 min: only the "done" one
+        save()
+        render()
+        close_editor()
+
+    # every timer that is still running, so a finished build can be removed early
+    run_box = tk.Frame(small)
+    run_box.pack(padx=8, pady=(8, 0), fill="x")
+
+    def t_remove(tid):
+        timers[:] = [t for t in timers if t["id"] != tid]
+        save()
+        render()
+        fill_running()
+
+    def fill_running():
+        for ch in run_box.winfo_children():
+            ch.destroy()
+        rt = running_timers()
+        if not rt:
+            return
+        tk.Label(run_box, text="Running", font=(FONT, 9, "bold")).pack(anchor="w")
+        now = time.time()
+        for tm in rt:
+            r = tk.Frame(run_box)
+            r.pack(fill="x", pady=1)
+            tk.Frame(r, width=12, height=4, bg=TIMER_COLORS[tm["color"]]).pack(side="left", pady=(6, 0))
+            tk.Label(r, text="%s  –  %s  (in %s)" % (timer_name(tm), fmt_finish(tm["end"], now),
+                                                     fmt_left(tm["end"] - now)),
+                     font=(FONT, 9)).pack(side="left", padx=(6, 0))
+            tk.Button(r, text="Remove", pady=0, font=(FONT, 8),
+                      command=lambda tid=tm["id"]: t_remove(tid)).pack(side="right")
+    fill_running()
+
+    sb = tk.Frame(small)
+    sb.pack(padx=8, pady=8, fill="x")
+    tk.Button(sb, text="Start timer", width=10, command=t_save).pack(side="left")
+    tk.Button(sb, text="Cancel", width=8, command=close_editor).pack(side="right")
+
+    def show_kind():
+        if kind.get() == "small":
+            big.pack_forget()
+            small.pack(fill="x")
+            head.config(text="Small event – timer")
+            t_ent.focus_set()
+        else:
+            small.pack_forget()
+            big.pack(fill="x")
+            head.config(text=d.strftime("%A, %d %B %Y"))
+            if rows:
+                rows[-1]["ent"].focus_set()
+
     win.bind("<Escape>", lambda e: close_editor())
 
+    show_kind()
     win.update_idletasks()
     ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
     x = max(5, min(x - ww // 2, root.winfo_screenwidth() - ww - 10))
     y = max(5, min(y + 10, root.winfo_screenheight() - wh - 60))
     win.geometry("+%d+%d" % (x, y))
     win.focus_force()
-    if rows:
-        rows[-1]["ent"].focus_set()
+    show_kind()  # focus the right box again after focus_force
 
 
 def on_click(event):
@@ -1071,6 +1327,135 @@ def reset_position():
     place_top_right()
 
 
+# ---- reminders for small events ----
+# One popup of our own in the bottom-right corner, with a sound. It stays until clicked,
+# Windows Do Not Disturb does not hide it, and it does not take the keyboard away from a
+# game or a program. (No Windows notification as well: that showed every reminder twice.)
+
+
+def work_area():
+    """Screen area without the taskbar (main monitor)."""
+    if IS_WIN:
+        try:
+            r = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):
+                return r.left, r.top, r.right, r.bottom
+        except Exception:
+            pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 60
+
+
+popups = []
+
+
+def place_popups():
+    left, top, right, bottom = work_area()
+    y = bottom - 12
+    for p in popups:
+        p.update_idletasks()
+        y -= p.winfo_reqheight()
+        p.geometry("+%d+%d" % (right - p.winfo_reqwidth() - 12, max(top, y)))
+        y -= 8
+
+
+FADE_MS, FADE_STEPS = 500, 20  # a clicked popup fades out over half a second
+
+
+def close_popup(p):
+    if getattr(p, "_fading", False):
+        return  # already fading: a second click does nothing
+    p._fading = True
+
+    def step(i):
+        try:
+            if i < FADE_STEPS:
+                p.attributes("-alpha", 1 - (i + 1) / FADE_STEPS)
+                root.after(FADE_MS // FADE_STEPS, step, i + 1)
+                return
+        except Exception:
+            pass  # no fading on this system: just close it
+        if p in popups:
+            popups.remove(p)
+        try:
+            p.destroy()
+        except Exception:
+            pass
+        place_popups()  # the others move down into the free space
+
+    step(0)
+
+
+def show_popup(title, body, color):
+    t = theme()
+    p = tk.Toplevel(root)
+    p.overrideredirect(True)  # also means Windows shows it without taking the keyboard focus
+    p.attributes("-topmost", True)
+    box = tk.Frame(p, bg=t["bg"], highlightthickness=2, highlightbackground=color, highlightcolor=color)
+    box.pack()
+    tk.Frame(box, height=4, bg=color).pack(fill="x")
+    widgets = [box,
+               tk.Label(box, text=title, bg=t["bg"], fg=t["fg"], font=(FONT, 11, "bold"),
+                        justify="left", wraplength=300),
+               tk.Label(box, text=body, bg=t["bg"], fg=t["fg"], font=(FONT, 10),
+                        justify="left", wraplength=300),
+               tk.Label(box, text="click to close", bg=t["bg"], fg=t["dim"], font=(FONT, 8))]
+    widgets[1].pack(anchor="w", padx=14, pady=(8, 2))
+    widgets[2].pack(anchor="w", padx=14)
+    widgets[3].pack(anchor="e", padx=10, pady=(4, 6))
+    for w in widgets:
+        w.config(cursor="hand2")
+        w.bind("<Button-1>", lambda e, p=p: close_popup(p))
+    popups.append(p)
+    place_popups()
+
+
+def notify(title, body, color):
+    try:
+        show_popup(title, body, color)
+    except Exception:
+        log_error(traceback.format_exc())
+    if IS_WIN:
+        try:
+            import winsound
+            winsound.MessageBeep(0x40)
+        except Exception:
+            pass
+
+
+def check_timers():
+    """Every few seconds: the 5-minute reminder, then the 'done' one. Works after a restart too:
+    a reminder that came due while the calendar was off is shown as soon as it starts."""
+    now = time.time()
+    changed = finished = False
+    for tm in sorted(timers, key=lambda t: t["end"]):
+        name, color = timer_name(tm), TIMER_COLORS[tm["color"]]
+        at = fmt_time(datetime.datetime.fromtimestamp(tm["end"]).strftime("%H:%M"))
+        if not tm["warned"] and now >= tm["end"] - WARN_SECONDS:
+            tm["warned"] = True
+            changed = True
+            if now < tm["end"]:
+                notify("%s – %s left" % (name, fmt_left(tm["end"] - now)),
+                       "Finishes at %s." % at, color)
+        if now >= tm["end"]:
+            late = now - tm["end"] > 120
+            notify("%s – done" % name,
+                   ("Finished at %s." % at) if late else "Finished just now (%s)." % at, color)
+            timers.remove(tm)
+            changed = finished = True
+    if changed:
+        save()
+    if finished:
+        render()  # its underline goes away
+
+
+def timer_loop():
+    try:
+        check_timers()
+    except Exception:
+        log_error(traceback.format_exc())
+    root.after(5000, timer_loop)
+
+
 # ---- right-click menu ----
 theme_var = tk.StringVar(value=settings["theme"])
 time_var = tk.StringVar(value=settings.get("time_format", "24"))
@@ -1086,7 +1471,10 @@ def set_setting(name, value):
     apply_look()
 
 
+menu_at = {"x": 0, "y": 0}
 menu = tk.Menu(root, tearoff=0)
+menu.add_command(label="+ Small event (timer)…",
+                 command=lambda: open_editor(today, menu_at["x"], menu_at["y"], "small"))
 menu.add_command(label="Go to this month", command=go_today)
 menu.add_checkbutton(label="Show notes", variable=notes_var, command=toggle_notes)
 menu.add_separator()
@@ -1124,6 +1512,7 @@ menu.add_command(label="Exit and turn off auto-start", command=exit_and_disable)
 
 def show_menu(event):
     hide_tip()
+    menu_at.update(x=event.x_root, y=event.y_root)
     try:
         menu.tk_popup(event.x_root, event.y_root)
     finally:
@@ -1365,6 +1754,7 @@ except Exception:
     log_error(traceback.format_exc())
 fast_loop()
 slow_loop()
+root.after(1500, timer_loop)  # first check soon after start: catches up on missed reminders
 try:
     root.mainloop()
 finally:
